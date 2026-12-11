@@ -2820,7 +2820,7 @@ static void refresh_cursor(Terminal *term, bool *cursor_visible)
   if (term->cursor.blink) {
     // For the TUI, this value doesn't actually matter, as long as it's non-zero. The terminal
     // emulator dictates the blink frequency, not the application.
-    // For GUIs we just pick an arbitrary value, for now.
+    // GUIs use an arbitrary value.
     shape_table[SHAPE_IDX_TERM].blinkon = 500;
     shape_table[SHAPE_IDX_TERM].blinkoff = 500;
   } else {
