@@ -48,50 +48,46 @@
 #include "os/proc.c.generated.h"
 
 #ifdef MSWIN
-static bool os_proc_tree_kill_rec(void *proc, int sig)
+/// Gets the start time of process `pid`, or 0 if not available.
+static uint64_t os_proc_start_time(int pid)
 {
-  if (proc == NULL) {
-    return false;
+  HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (DWORD)pid);
+  if (h == NULL) {
+    return 0;
   }
-  PROCESSENTRY32 pe;
-  DWORD pid = GetProcessId(proc);
-
-  if (pid != 0) {
-    HANDLE h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (h != INVALID_HANDLE_VALUE) {
-      pe.dwSize = sizeof(PROCESSENTRY32);
-      if (!Process32First(h, &pe)) {
-        goto theend;
-      }
-      do {
-        if (pe.th32ParentProcessID == pid) {
-          HANDLE ph = OpenProcess(PROCESS_ALL_ACCESS, false, pe.th32ProcessID);
-          if (ph != NULL) {
-            os_proc_tree_kill_rec(ph, sig);
-            CloseHandle(ph);
-          }
-        }
-      } while (Process32Next(h, &pe));
-      CloseHandle(h);
-    }
-  }
-
-theend:
-  return (bool)TerminateProcess(proc, (unsigned)sig);
+  FILETIME start, unused;
+  bool ok = GetProcessTimes(h, &start, &unused, &unused, &unused);
+  CloseHandle(h);
+  return ok ? ((uint64_t)start.dwHighDateTime << 32) | start.dwLowDateTime : 0;
 }
+
 /// Kills process `pid` and its descendants recursively.
 bool os_proc_tree_kill(int pid, int sig)
 {
   assert(sig >= 0);
   assert(sig == SIGTERM || sig == SIGKILL);
-  if (pid > 0) {
-    ILOG("terminating process tree: %d", pid);
-    HANDLE h = OpenProcess(PROCESS_ALL_ACCESS, false, (DWORD)pid);
-    return os_proc_tree_kill_rec(h, sig);
-  } else {
+  if (pid <= 0) {
     ELOG("invalid pid: %d", pid);
+    return false;
   }
-  return false;
+  ILOG("terminating process tree: %d", pid);
+  // While this handle is open, Windows won't reuse `pid`. #43661
+  HANDLE h = OpenProcess(PROCESS_ALL_ACCESS, false, (DWORD)pid);
+  if (h == NULL) {
+    return false;
+  }
+
+  int *children;
+  size_t count;
+  os_proc_children(pid, &children, &count);
+  for (size_t i = 0; i < count; i++) {
+    os_proc_tree_kill(children[i], sig);
+  }
+  xfree(children);
+
+  bool ok = TerminateProcess(h, (unsigned)sig);
+  CloseHandle(h);
+  return ok;
 }
 #else
 /// Kills process group where `pid` is the process group leader.
@@ -141,8 +137,11 @@ int os_proc_children(int ppid, int **proc_list, size_t *proc_count)
     return 2;
   }
   // Collect processes whose parent matches `ppid`.
+  // If older than `ppid`, its actual parent exited (PID was reused). #43661
+  const uint64_t parent_start = os_proc_start_time(ppid);
   do {
-    if (pe.th32ParentProcessID == (DWORD)ppid) {
+    if (pe.th32ParentProcessID == (DWORD)ppid
+        && os_proc_start_time((int)pe.th32ProcessID) >= parent_start) {
       temp = xrealloc(temp, (*proc_count + 1) * sizeof(*temp));
       temp[*proc_count] = (int)pe.th32ProcessID;
       (*proc_count)++;
