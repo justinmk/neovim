@@ -1022,25 +1022,43 @@ describe('jobs', function()
 
       it('respects timeout if job is stopped but still running', function()
         skip(is_os('win'), 'N/A: requires sh')
-        local status, elapsed = unpack(exec_lua(function()
-          local ready = false
-          local job = vim.fn.jobstart({ 'sh', '-c', "trap '' TERM; echo ready; exec sleep 10" }, {
-            on_stdout = function()
-              ready = true
-            end,
-          })
+        local function interrupt_jobwait(args)
+          local notify = 'call rpcnotify(g:channel, '
+          feed_command(('%s"ready") | %s"wait", jobwait(%s))'):format(notify, notify, args))
+          eq({ 'notification', 'ready', {} }, next_msg())
+          feed('<c-c>')
+          return next_msg()[3][1]
+        end
+
+        exec_lua(function()
+          local ready = 0
+          local function start(signal, pty)
+            local cmd = ("trap '' %s; echo ready; exec sleep 10"):format(signal)
+            return vim.fn.jobstart({ 'sh', '-c', cmd }, {
+              pty = pty,
+              on_stdout = function(_, data)
+                ready = ready + (data[1]:find('ready') and 1 or 0)
+              end,
+            })
+          end
+          vim.g.jobs = { start('HUP', true), start('TERM', false) }
           vim.wait(5000, function()
-            return ready
+            return ready == 2
           end)
-          vim.fn.jobstop(job)
-          local start = vim.uv.hrtime()
-          local status = { vim.fn.jobwait({ job }, 0)[1], vim.fn.jobwait({ job }, 10)[1] }
-          local elapsed = (vim.uv.hrtime() - start) / 1e6
-          table.insert(status, vim.fn.jobwait({ job })[1]) -- Killed after KILL_TIMEOUT_MS.
-          return { status, elapsed }
-        end))
-        eq({ -1, -1, -3 }, status)
+        end)
+        eq({ -2, -1 }, interrupt_jobwait('g:jobs, 10000')) -- Stops the first job.
+        fn.jobstop(eval('g:jobs[1]'))
+        local start = vim.uv.hrtime()
+        eq({ -1, -1 }, eval('jobwait(g:jobs, 0)'))
+        eq({ -1, -1 }, eval('jobwait(g:jobs, 10)'))
+        local elapsed = (vim.uv.hrtime() - start) / 1e6
         ok(elapsed < 1000, '<1000', elapsed)
+        eq({ -3, -3 }, eval('jobwait(g:jobs)')) -- Killed after KILL_TIMEOUT_MS.
+
+        -- Exited (interrupted) job, whose channel still exists.
+        command('enew | let g:id = jobstart(["sleep", "10"], {"term": v:true})')
+        eq({ -2 }, interrupt_jobwait('[g:id]'))
+        eq({ -3, 5 }, eval('jobwait([g:id, jobstart("exit 5")])'))
       end)
 
       it('can pass 0 to check if a job exists', function()

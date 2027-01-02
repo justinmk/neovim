@@ -3591,9 +3591,8 @@ static void f_jobwait(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
 
   list_T *args = argvars[0].vval.v_list;
   Channel **jobs = xcalloc((size_t)tv_list_len(args), sizeof(*jobs));
+  bool *stopped = xcalloc((size_t)tv_list_len(args), sizeof(*stopped));  // Before jobwait().
   MultiQueue *waiting_jobs = multiqueue_new(loop_on_put, &main_loop);
-
-  const uint64_t start = os_hrtime();
 
   // Validate, prepare jobs for waiting.
   int i = 0;
@@ -3603,7 +3602,7 @@ static void f_jobwait(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
         || !(chan = find_channel((uint64_t)TV_LIST_ITEM_TV(arg)->vval.v_number))
         || chan->streamtype != kChannelStreamProc) {
       jobs[i] = NULL;  // Invalid job.
-    } else if (chan->stream.proc.status >= 0) {
+    } else if (chan->stream.proc.status >= 0 || !chan->stream.proc.refcount) {
       // Job exited but is not fully destroyed.
       // Ensure all callbacks on its event queue are executed. #15402
       proc_wait(&chan->stream.proc, -1, NULL);
@@ -3611,6 +3610,8 @@ static void f_jobwait(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
     } else {
       jobs[i] = chan;
       channel_incref(chan);
+      stopped[i] = chan->stream.proc.stopped_time != 0;
+      chan->stream.proc.status = -1;  // Forget -2 ("interrupted") from a previous jobwait().
       // Flush any events in the job's queue before temporarily replacing it.
       multiqueue_process_events(chan->events);
       multiqueue_replace_parent(chan->events, waiting_jobs);
@@ -3619,8 +3620,10 @@ static void f_jobwait(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
   });
 
   int timeout = -1;
+  uint64_t start = 0;
   if (argvars[1].v_type == VAR_NUMBER && argvars[1].vval.v_number >= 0) {
     timeout = (int)argvars[1].vval.v_number;
+    start = os_hrtime();
   }
   int remaining = timeout;
 
@@ -3664,14 +3667,14 @@ static void f_jobwait(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
     multiqueue_process_events(jobs[i]->events);
     multiqueue_replace_parent(jobs[i]->events, main_loop.events);
 
-    Proc *proc = &jobs[i]->stream.proc;
-    bool was_stopped = proc->stopped_time != 0 && proc->stopped_time < start;
-    tv_list_append_number(rv, was_stopped && proc->status >= 0 ? -3 : proc->status);
+    int status = jobs[i]->stream.proc.status;
+    tv_list_append_number(rv, stopped[i] && status >= 0 ? -3 : status);
     channel_decref(jobs[i]);
   }
 
   multiqueue_free(waiting_jobs);
   xfree(jobs);
+  xfree(stopped);
   if (busy) {
     ui_busy_stop();
   }
