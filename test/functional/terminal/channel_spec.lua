@@ -70,6 +70,7 @@ describe('terminal channel is closed and later released if', function()
     )
     screen:expect({ any = '%[Terminal closed%]' })
     eq(chans, eval('len(nvim_list_chans())'))
+    eq(0, eval('nvim_get_chan_info(id).exitcode'))
     feed('i<CR>') -- Delete terminal.
     poke_eventloop() -- Process pending input.
     -- Channel has been released after processing free_channel_event().
